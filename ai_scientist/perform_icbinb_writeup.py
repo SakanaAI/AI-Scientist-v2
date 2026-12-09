@@ -10,6 +10,7 @@ import unicodedata
 import uuid
 import tempfile
 
+from ai_scientist.utils.security import run_chktex
 from ai_scientist.llm import (
     get_response_from_llm,
     extract_json_between_markers,
@@ -1044,9 +1045,7 @@ def perform_writeup(
             # Get reflection_page_info
             reflection_page_info = get_reflection_page_info(reflection_pdf, page_limit)
 
-            check_output = os.popen(  # TODO: should prob use subprocess instead
-                f"chktex {writeup_file} -q -n2 -n24 -n13 -n1"
-            ).read()
+            check_output = run_chktex(writeup_file)
 
             reflection_prompt = f"""
 Now let's reflect and identify any issues (including but not limited to):
