@@ -69,6 +69,7 @@ By default, the system uses the `OPENAI_API_KEY` environment variable for OpenAI
 #### Gemini Models
 
 By default, the system uses the `GEMINI_API_KEY` environment variable for Gemini models through OpenAI API.
+The supported Gemini models can also be used for VLM-based figure review.
 
 #### Claude Models via AWS Bedrock
 
@@ -92,6 +93,14 @@ export S2_API_KEY="YOUR_S2_KEY_HERE"
 # export AWS_ACCESS_KEY_ID="YOUR_AWS_ACCESS_KEY_ID"
 # export AWS_SECRET_ACCESS_KEY="YOUR_AWS_SECRET_KEY"
 # export AWS_REGION_NAME="your-aws-region"
+```
+
+### Run Tests
+
+The focused VLM regression tests use only the Python standard library test runner:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## Generate Research Ideas
