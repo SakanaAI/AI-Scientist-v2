@@ -17,9 +17,7 @@ from ai_scientist.vlm import (
 class RecordingClient:
     def __init__(self, contents):
         self.calls = []
-        self.chat = SimpleNamespace(
-            completions=SimpleNamespace(create=self._create)
-        )
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
         self._contents = contents
         self._model = None
 
@@ -29,7 +27,7 @@ class RecordingClient:
         return SimpleNamespace(
             model=self._model,
             created=1,
-            usage=None,
+            usage=SimpleNamespace(completion_tokens_details=None),
             choices=[
                 SimpleNamespace(message=SimpleNamespace(content=content))
                 for content in self._contents
@@ -64,12 +62,12 @@ class GeminiVlmTest(unittest.TestCase):
         self.assertEqual(client.calls[0]["model"], "gemini-2.5-flash")
         self.assertNotIn("seed", client.calls[0])
         request_content = client.calls[0]["messages"][1]["content"]
-        self.assertEqual(request_content[0], {"type": "text", "text": "Review this figure"})
+        self.assertEqual(
+            request_content[0], {"type": "text", "text": "Review this figure"}
+        )
         self.assertEqual(request_content[1]["type"], "image_url")
         self.assertTrue(
-            request_content[1]["image_url"]["url"].startswith(
-                "data:image/jpeg;base64,"
-            )
+            request_content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
         )
 
     def test_get_batch_responses_from_vlm_routes_gemini(self):

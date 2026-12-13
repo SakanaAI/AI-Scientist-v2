@@ -17,6 +17,12 @@ AVAILABLE_VLMS = [
     "gpt-4o-mini-2024-07-18",
     "o3-mini",
 
+    # Google Gemini models
+    "gemini-2.0-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-preview-04-17",
+    "gemini-2.5-pro-preview-03-25",
+
     # Ollama models
 
     # llama4
@@ -104,7 +110,7 @@ def make_vlm_call(client, model, temperature, system_message, prompt):
             temperature=temperature,
             max_tokens=MAX_NUM_TOKENS,
         )
-    elif "gpt" in model:
+    elif "gpt" in model or "gemini" in model:
         return client.chat.completions.create(
             model=model,
             messages=[
@@ -209,6 +215,15 @@ def create_client(model: str) -> tuple[Any, str]:
             api_key=os.environ.get("OLLAMA_API_KEY", ""),
             base_url="http://localhost:11434/v1"
         ), model
+    elif "gemini" in model:
+        print(f"Using Gemini API with model {model}.")
+        return (
+            openai.OpenAI(
+                api_key=os.environ["GEMINI_API_KEY"],
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            ),
+            model,
+        )
     else:
         raise ValueError(f"Model {model} not supported.")
 
@@ -312,6 +327,17 @@ def get_batch_responses_from_vlm(
                 max_tokens=MAX_NUM_TOKENS,
                 n=n_responses,
                 seed=0,
+            )
+        elif "gemini" in model:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_message},
+                    *new_msg_history,
+                ],
+                temperature=temperature,
+                max_tokens=MAX_NUM_TOKENS,
+                n=n_responses,
             )
         else:
             # Get multiple responses
