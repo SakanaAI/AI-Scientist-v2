@@ -855,6 +855,119 @@ def gather_citations(base_folder, num_cite_rounds=20, small_model="gpt-4o-2024-0
         return citations_text if citations_text else None
 
 
+def _clean_latex_text(latex_code):
+    cleanup_map = {
+        "</end": r"\\end",
+        "</begin": r"\\begin",
+        "’": "'",
+    }
+    cleaned = latex_code
+    for bad_str, repl_str in cleanup_map.items():
+        cleaned = cleaned.replace(bad_str, repl_str)
+    return re.sub(r"(\d+(?:\.\d+)?)%", r"\1\\%", cleaned)
+
+
+def _compile_and_sync_tex(
+    latex_folder,
+    target_pdf,
+    writeup_file,
+    candidate_latex,
+    last_valid_pdf,
+    last_valid_latex,
+):
+    """Compile target_pdf and keep template.tex synced to the last valid PDF."""
+    prev_target_backup = None
+    backup_dir = None
+    if osp.exists(target_pdf):
+        backup_dir = tempfile.mkdtemp(prefix="writeup_target_backup_")
+        prev_target_backup = osp.join(backup_dir, osp.basename(target_pdf))
+        shutil.move(target_pdf, prev_target_backup)
+
+    try:
+        if candidate_latex is not None:
+            with open(writeup_file, "w", encoding="utf-8") as fo:
+                fo.write(candidate_latex)
+            compiled_source = candidate_latex
+        else:
+            with open(writeup_file, "r", encoding="utf-8") as fi:
+                compiled_source = fi.read()
+
+        stale_template_pdf = osp.join(latex_folder, "template.pdf")
+        if osp.exists(stale_template_pdf):
+            os.remove(stale_template_pdf)
+
+        compile_latex(latex_folder, target_pdf)
+        if osp.exists(target_pdf):
+            return True, target_pdf, compiled_source
+
+        if prev_target_backup is not None and osp.exists(prev_target_backup):
+            shutil.move(prev_target_backup, target_pdf)
+        if last_valid_latex is not None:
+            with open(writeup_file, "w", encoding="utf-8") as fo:
+                fo.write(last_valid_latex)
+        return False, last_valid_pdf, last_valid_latex
+    except Exception:
+        if (
+            prev_target_backup is not None
+            and osp.exists(prev_target_backup)
+            and not osp.exists(target_pdf)
+        ):
+            shutil.move(prev_target_backup, target_pdf)
+        if last_valid_latex is not None:
+            with open(writeup_file, "w", encoding="utf-8") as fo:
+                fo.write(last_valid_latex)
+        raise
+    finally:
+        if backup_dir is not None and osp.exists(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _apply_reflection_response(
+    reflection_response,
+    current_latex,
+    writeup_file,
+    latex_folder,
+    target_pdf,
+    last_valid_pdf,
+    last_valid_latex,
+    step_label,
+):
+    """Apply a fenced LaTeX reflection response if present and changed.
+
+    Returns (should_break, last_valid_pdf, last_valid_latex, current_latex).
+    """
+    reflection_code_match = re.search(
+        r"```latex(.*?)```", reflection_response, re.DOTALL
+    )
+    if not reflection_code_match:
+        print(f"No valid LaTeX code block found in {step_label}.")
+        return True, last_valid_pdf, last_valid_latex, current_latex
+
+    reflected_latex_code = reflection_code_match.group(1).strip()
+    if reflected_latex_code == current_latex:
+        print(f"No changes in {step_label}.")
+        return True, last_valid_pdf, last_valid_latex, current_latex
+
+    final_text = _clean_latex_text(reflected_latex_code)
+    if final_text == current_latex:
+        print(f"No changes in {step_label}.")
+        return True, last_valid_pdf, last_valid_latex, current_latex
+
+    compiled, last_valid_pdf, last_valid_latex = _compile_and_sync_tex(
+        latex_folder,
+        target_pdf,
+        writeup_file,
+        final_text,
+        last_valid_pdf,
+        last_valid_latex,
+    )
+    if compiled:
+        current_latex = last_valid_latex
+    elif last_valid_latex is None:
+        current_latex = final_text
+    return False, last_valid_pdf, last_valid_latex, current_latex
+
+
 def perform_writeup(
     base_folder,
     citations_text=None,
@@ -867,19 +980,47 @@ def perform_writeup(
 ):
     pdf_file = osp.join(base_folder, f"{osp.basename(base_folder)}.pdf")
     latex_folder = osp.join(base_folder, "latex")
-
-    # Cleanup any previous latex folder and pdf
-    if osp.exists(latex_folder):
-        shutil.rmtree(latex_folder)
-    if osp.exists(pdf_file):
-        os.remove(pdf_file)
-
-    # Remove any previous reflection PDFs
-    for old_pdf in os.listdir(base_folder):
-        if old_pdf.endswith(".pdf") and "reflection" in old_pdf:
-            os.remove(osp.join(base_folder, old_pdf))
+    prior_backup_dir = None
+    backup_complete = False
+    last_valid_pdf = None
+    last_valid_latex = None
 
     try:
+        base_pdf_name = osp.basename(pdf_file)
+        prior_reflection_pdfs = [
+            old_pdf
+            for old_pdf in (os.listdir(base_folder) if osp.isdir(base_folder) else [])
+            if old_pdf.endswith(".pdf")
+            and "reflection" in old_pdf
+            and old_pdf != base_pdf_name
+        ]
+        has_prior_pdf = osp.exists(pdf_file) or bool(prior_reflection_pdfs)
+
+        # Preserve prior valid PDF/tex artifacts across retries until a new valid PDF is compiled
+        if has_prior_pdf:
+            prior_backup_dir = tempfile.mkdtemp(
+                dir=base_folder, prefix=".writeup_backup_"
+            )
+            if osp.exists(latex_folder):
+                shutil.copytree(latex_folder, osp.join(prior_backup_dir, "latex"))
+            if osp.exists(pdf_file):
+                shutil.copy2(pdf_file, osp.join(prior_backup_dir, base_pdf_name))
+            for old_pdf in prior_reflection_pdfs:
+                shutil.copy2(
+                    osp.join(base_folder, old_pdf),
+                    osp.join(prior_backup_dir, old_pdf),
+                )
+            backup_complete = True
+
+            if osp.exists(latex_folder):
+                shutil.rmtree(latex_folder)
+            if osp.exists(pdf_file):
+                os.remove(pdf_file)
+            for old_pdf in prior_reflection_pdfs:
+                os.remove(osp.join(base_folder, old_pdf))
+        elif osp.exists(latex_folder):
+            shutil.rmtree(latex_folder)
+
         idea_text = load_idea_text(base_folder)
         exp_summaries = load_exp_summaries(base_folder)
         filtered_summaries_for_writeup = filter_experiment_summaries(
@@ -895,7 +1036,7 @@ def perform_writeup(
             )
 
         writeup_file = osp.join(latex_folder, "template.tex")
-        with open(writeup_file, "r") as f:
+        with open(writeup_file, "r", encoding="utf-8") as f:
             writeup_text = f.read()
 
         # Gather plot filenames from figures/ folder
@@ -916,8 +1057,15 @@ def perform_writeup(
             aggregator_code = "No aggregator script found."
 
         if no_writing:
-            compile_latex(latex_folder, pdf_file)
-            return osp.exists(pdf_file)
+            _, last_valid_pdf, last_valid_latex = _compile_and_sync_tex(
+                latex_folder,
+                pdf_file,
+                writeup_file,
+                None,
+                last_valid_pdf,
+                last_valid_latex,
+            )
+            return last_valid_pdf is not None and osp.exists(last_valid_pdf)
 
         # If no citations provided, try to load from cache first
         if citations_text is None:
@@ -942,11 +1090,11 @@ def perform_writeup(
 
         # Insert citations into template.tex
         if citations_text:
-            with open(writeup_file, "r") as f:
+            with open(writeup_file, "r", encoding="utf-8") as f:
                 content = f.read()
             pattern_end = r"\end{filecontents}"
             content = content.replace(pattern_end, f"\n{citations_text}{pattern_end}")
-            with open(writeup_file, "w") as f:
+            with open(writeup_file, "w", encoding="utf-8") as f:
                 f.write(content)
 
         # Generate VLM-based descriptions
@@ -983,7 +1131,7 @@ def perform_writeup(
             page_limit=page_limit
         )
         big_client, big_client_model = create_client(big_model)
-        with open(writeup_file, "r") as f:
+        with open(writeup_file, "r", encoding="utf-8") as f:
             writeup_text = f.read()
 
         combined_prompt = writeup_prompt.format(
@@ -1007,12 +1155,16 @@ def perform_writeup(
         if not latex_code_match:
             return False
         updated_latex_code = latex_code_match.group(1).strip()
-        with open(writeup_file, "w") as f:
+        with open(writeup_file, "w", encoding="utf-8") as f:
             f.write(updated_latex_code)
+
+        current_latex = updated_latex_code
+        reflection_pdf = pdf_file
+        i = -1
 
         # Multiple reflection loops on the final LaTeX
         for i in range(n_writeup_reflections):
-            with open(writeup_file, "r") as f:
+            with open(writeup_file, "r", encoding="utf-8") as f:
                 current_latex = f.read()
 
             # Check for unused or invalid figure references
@@ -1030,20 +1182,35 @@ def perform_writeup(
             )
             # Compile current version before reflection
             print(f"[green]Compiling PDF for reflection {i+1}...[/green]")
-            compile_latex(latex_folder, reflection_pdf)
+            compiled, last_valid_pdf, last_valid_latex = _compile_and_sync_tex(
+                latex_folder,
+                reflection_pdf,
+                writeup_file,
+                None,
+                last_valid_pdf,
+                last_valid_latex,
+            )
+            if compiled:
+                current_latex = last_valid_latex
+
+            pdf_for_review = (
+                reflection_pdf
+                if osp.exists(reflection_pdf)
+                else (last_valid_pdf or reflection_pdf)
+            )
 
             review_img_cap_ref = perform_imgs_cap_ref_review(
-                vlm_client, vlm_model, reflection_pdf
+                vlm_client, vlm_model, pdf_for_review
             )
 
             # Detect duplicate figures between main text and appendix
             analysis_duplicate_figs = detect_duplicate_figures(
-                vlm_client, vlm_model, reflection_pdf
+                vlm_client, vlm_model, pdf_for_review
             )
             print(analysis_duplicate_figs)
 
             # Get reflection_page_info
-            reflection_page_info = get_reflection_page_info(reflection_pdf, page_limit)
+            reflection_page_info = get_reflection_page_info(pdf_for_review, page_limit)
 
             check_output = run_chktex(writeup_file)
 
@@ -1091,36 +1258,30 @@ Ensure proper citation usage:
             )
 
             # 2nd run:
-            reflection_code_match = re.search(
-                r"```latex(.*?)```", reflection_response, re.DOTALL
+            should_break, last_valid_pdf, last_valid_latex, current_latex = (
+                _apply_reflection_response(
+                    reflection_response,
+                    current_latex,
+                    writeup_file,
+                    latex_folder,
+                    reflection_pdf,
+                    last_valid_pdf,
+                    last_valid_latex,
+                    f"reflection step {i+1}",
+                )
             )
-            if reflection_code_match:
-                reflected_latex_code = reflection_code_match.group(1).strip()
-                if reflected_latex_code != current_latex:
-                    final_text = reflected_latex_code
-                    cleanup_map = {
-                        "</end": r"\\end",
-                        "</begin": r"\\begin",
-                        "’": "'",
-                    }
-                    for bad_str, repl_str in cleanup_map.items():
-                        final_text = final_text.replace(bad_str, repl_str)
-                    final_text = re.sub(r"(\d+(?:\.\d+)?)%", r"\1\\%", final_text)
-
-                    with open(writeup_file, "w") as fo:
-                        fo.write(final_text)
-
-                    compile_latex(latex_folder, reflection_pdf)
-                else:
-                    print(f"No changes in reflection step {i+1}.")
-                    break
-            else:
-                print(f"No valid LaTeX code block found in reflection step {i+1}.")
+            if should_break:
                 break
+
             # Get new reflection_page_info
-            reflection_page_info = get_reflection_page_info(reflection_pdf, page_limit)
+            pdf_for_review = (
+                reflection_pdf
+                if osp.exists(reflection_pdf)
+                else (last_valid_pdf or reflection_pdf)
+            )
+            reflection_page_info = get_reflection_page_info(pdf_for_review, page_limit)
             review_img_selection = perform_imgs_cap_ref_review_selection(
-                vlm_client, vlm_model, reflection_pdf, reflection_page_info
+                vlm_client, vlm_model, pdf_for_review, reflection_page_info
             )
             img_reflection_prompt = f"""Now let's reflect on
 The following figures are currently used in the paper: {sorted(used_figs)}
@@ -1158,38 +1319,39 @@ If you believe you are done with reflection, simply say: "I am done"."""
                 )
                 break
 
-            reflection_code_match = re.search(
-                r"```latex(.*?)```", reflection_response, re.DOTALL
+            should_break, last_valid_pdf, last_valid_latex, current_latex = (
+                _apply_reflection_response(
+                    reflection_response,
+                    current_latex,
+                    writeup_file,
+                    latex_folder,
+                    reflection_pdf,
+                    last_valid_pdf,
+                    last_valid_latex,
+                    f"reflection step {i+1}",
+                )
             )
-            if reflection_code_match:
-                reflected_latex_code = reflection_code_match.group(1).strip()
-                if reflected_latex_code != current_latex:
-                    final_text = reflected_latex_code
-                    cleanup_map = {
-                        "</end": r"\\end",
-                        "</begin": r"\\begin",
-                        "’": "'",
-                    }
-                    for bad_str, repl_str in cleanup_map.items():
-                        final_text = final_text.replace(bad_str, repl_str)
-                    final_text = re.sub(r"(\d+(?:\.\d+)?)%", r"\1\\%", final_text)
-
-                    with open(writeup_file, "w") as fo:
-                        fo.write(final_text)
-
-                    compile_latex(latex_folder, reflection_pdf)
-                else:
-                    print(f"No changes in reflection step {i+1}.")
-                    break
-            else:
-                print(f"No valid LaTeX code block found in reflection step {i+1}.")
+            if should_break:
                 break
+
+        if n_writeup_reflections <= 0:
+            compiled, last_valid_pdf, last_valid_latex = _compile_and_sync_tex(
+                latex_folder,
+                pdf_file,
+                writeup_file,
+                None,
+                last_valid_pdf,
+                last_valid_latex,
+            )
+            if compiled:
+                current_latex = last_valid_latex
 
         # Final reflection on page limit
         # Save PDF with reflection
 
         # Get new reflection_page_info
-        reflection_page_info = get_reflection_page_info(reflection_pdf, page_limit)
+        page_info_pdf = last_valid_pdf if last_valid_pdf is not None else reflection_pdf
+        reflection_page_info = get_reflection_page_info(page_info_pdf, page_limit)
 
         final_reflection_prompt = """{reflection_page_info}
 USE MINIMAL EDITS TO OPTIMIZE THE PAGE LIMIT USAGE."""
@@ -1206,39 +1368,80 @@ USE MINIMAL EDITS TO OPTIMIZE THE PAGE LIMIT USAGE."""
             base_folder, f"{osp.basename(base_folder)}_reflection_final_page_limit.pdf"
         )
         # Compile current version before reflection
-        print(f"[green]Compiling PDF for reflection final page limit...[/green]")
+        print("[green]Compiling PDF for reflection final page limit...[/green]")
 
-        print(f"reflection step {i+1}")
+        if i >= 0:
+            print(f"reflection step {i+1}")
 
-        reflection_code_match = re.search(
-            r"```latex(.*?)```", reflection_response, re.DOTALL
+        _, last_valid_pdf, last_valid_latex, current_latex = (
+            _apply_reflection_response(
+                reflection_response,
+                current_latex,
+                writeup_file,
+                latex_folder,
+                reflection_pdf,
+                last_valid_pdf,
+                last_valid_latex,
+                "reflection page step",
+            )
         )
-        if reflection_code_match:
-            reflected_latex_code = reflection_code_match.group(1).strip()
-            if reflected_latex_code != current_latex:
-                final_text = reflected_latex_code
-                cleanup_map = {
-                    "</end": r"\\end",
-                    "</begin": r"\\begin",
-                    "’": "'",
-                }
-                for bad_str, repl_str in cleanup_map.items():
-                    final_text = final_text.replace(bad_str, repl_str)
-                final_text = re.sub(r"(\d+(?:\.\d+)?)%", r"\1\\%", final_text)
 
-                with open(writeup_file, "w") as fo:
-                    fo.write(final_text)
-
-                compile_latex(latex_folder, reflection_pdf)
-            else:
-                print(f"No changes in reflection page step.")
-
-        return osp.exists(reflection_pdf)
+        return last_valid_pdf is not None and osp.exists(last_valid_pdf)
 
     except Exception:
         print("EXCEPTION in perform_writeup:")
         print(traceback.format_exc())
-        return False
+        has_valid_pdf = last_valid_pdf is not None and osp.exists(last_valid_pdf)
+        if has_valid_pdf and last_valid_latex is not None:
+            try:
+                with open(
+                    osp.join(latex_folder, "template.tex"), "w", encoding="utf-8"
+                ) as fo:
+                    fo.write(last_valid_latex)
+            except OSError:
+                pass
+        return has_valid_pdf
+    finally:
+        if prior_backup_dir is not None:
+            has_valid_pdf = last_valid_pdf is not None and osp.exists(last_valid_pdf)
+            restore_failed = False
+            if backup_complete and not has_valid_pdf:
+                try:
+                    if osp.exists(latex_folder):
+                        shutil.rmtree(latex_folder)
+                except OSError:
+                    restore_failed = True
+                try:
+                    if osp.exists(pdf_file):
+                        os.remove(pdf_file)
+                except OSError:
+                    restore_failed = True
+                if osp.isdir(base_folder):
+                    for partial_pdf in os.listdir(base_folder):
+                        if (
+                            partial_pdf.endswith(".pdf")
+                            and "reflection" in partial_pdf
+                            and partial_pdf != base_pdf_name
+                        ):
+                            try:
+                                os.remove(osp.join(base_folder, partial_pdf))
+                            except OSError:
+                                restore_failed = True
+                for entry in os.listdir(prior_backup_dir):
+                    try:
+                        shutil.move(
+                            osp.join(prior_backup_dir, entry),
+                            osp.join(base_folder, entry),
+                        )
+                    except OSError:
+                        restore_failed = True
+            if restore_failed:
+                print(
+                    f"Warning: failed to restore prior writeup backup from "
+                    f"{prior_backup_dir}"
+                )
+            else:
+                shutil.rmtree(prior_backup_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
