@@ -110,7 +110,6 @@ class MetricValue_old(DataClassJsonMixin):
 
 
 @dataclass
-@total_ordering
 class MetricValue(DataClassJsonMixin):
     """
     Represents one or more metric values to be optimized, which can be compared to other metric values.
@@ -169,16 +168,20 @@ class MetricValue(DataClassJsonMixin):
                 self.value = float(self.value)
 
     def __gt__(self, other) -> bool:
+        if not isinstance(other, MetricValue):
+            return NotImplemented
         if self.value is None:
+            return False
+        self_val = self.get_mean_value()
+        if np.isnan(self_val):
             return False
         if other.value is None:
             return True
+        other_val = other.get_mean_value()
+        if np.isnan(other_val):
+            return True
 
         assert type(self) is type(other)
-
-        # Get mean values for comparison
-        self_val = self.get_mean_value()
-        other_val = other.get_mean_value()
 
         if self_val == other_val:
             return False
@@ -187,6 +190,21 @@ class MetricValue(DataClassJsonMixin):
         should_maximize = self._should_maximize()
         comp = self_val > other_val
         return comp if should_maximize else not comp
+
+    def __lt__(self, other) -> bool:
+        if not isinstance(other, MetricValue):
+            return NotImplemented
+        return other.__gt__(self)
+
+    def __le__(self, other) -> bool:
+        if not isinstance(other, MetricValue):
+            return NotImplemented
+        return not self.__gt__(other)
+
+    def __ge__(self, other) -> bool:
+        if not isinstance(other, MetricValue):
+            return NotImplemented
+        return not other.__gt__(self)
 
     def _should_maximize(self) -> bool:
         """Determine if we should maximize based on the metric format"""
