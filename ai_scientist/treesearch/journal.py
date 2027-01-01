@@ -452,17 +452,10 @@ class Journal:
         for node in nodes:
             if not node.is_seed_node:
                 candidate_info = (
-                    f"ID: {node.id}\n" f"Metric: {str(node.metric)}\n"
-                    if node.metric
-                    else (
-                        "N/A\n" f"Training Analysis: {node.analysis}\n"
-                        if hasattr(node, "analysis")
-                        else (
-                            "N/A\n" f"VLM Feedback: {node.vlm_feedback_summary}\n"
-                            if hasattr(node, "vlm_feedback_summary")
-                            else "N/A\n"
-                        )
-                    )
+                    f"ID: {node.id}\n"
+                    f"Metric: {str(node.metric) if node.metric else 'N/A'}\n"
+                    f"Training Analysis: {node.analysis if getattr(node, 'analysis', None) else 'N/A'}\n"
+                    f"VLM Feedback: {node.vlm_feedback_summary if getattr(node, 'vlm_feedback_summary', None) else 'N/A'}\n"
                 )
                 prompt["Candidates"] += candidate_info
 
